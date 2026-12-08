@@ -1,0 +1,11 @@
+# Personal routes and exports - keep them out of the public repo
+*.gpx
+*.kml
+*.pdf
+
+# OS / editor clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

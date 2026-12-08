@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<!--
+  PaperTrail - print true-scale A4 map sheets for any route.
+  AI-assisted: written with help from Claude (Anthropic), reviewed and tested by a human.
+  MIT License. Map data (c) OpenStreetMap contributors. See README.md.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PaperTrail – A4 map sheets</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style id="pg">@page{size:A4 landscape;margin:0}</style>
+<style>
+:root{--ink:#14202b;--acc:#c62828}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.4 system-ui,sans-serif;color:var(--ink);background:#e6e9ec}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 14px;background:#fff;border-bottom:1px solid #ccd;position:sticky;top:0;z-index:1000}
+.bar input,.bar select,.bar button{font:inherit;font-size:15px;padding:7px 10px;border:1px solid #aab;border-radius:6px;background:#fff;min-height:38px;color:var(--ink)}
+.bar button{cursor:pointer}.bar button.on{background:var(--ink);color:#fff}
+.bar .main{background:var(--acc);color:#fff;border-color:var(--acc);font-weight:600}
+.grp{display:flex;gap:4px;align-items:center}
+.hint{font-size:13px;color:#445;padding:8px 14px}
+.wrap{overflow:auto;padding:16px}
+.sheet{background:#fff;position:relative;margin:0 auto;box-shadow:0 2px 14px #0003}
+.sheet.land{width:277mm;height:190mm}.sheet.port{width:190mm;height:277mm}
+#map{position:absolute;left:0;top:0;right:0;bottom:9mm;background:#fff}
+#mn{position:absolute;left:0;top:0;width:100%;height:calc(100% - 9mm);pointer-events:none;z-index:500}
+.foot{position:absolute;left:0;right:0;bottom:0;height:9mm;display:flex;gap:4mm;align-items:center;padding:0 3mm;font-size:9pt;border-top:.3mm solid #000;white-space:nowrap;overflow:hidden}
+.foot b{font-size:12pt}.foot .r{margin-left:auto;font-size:6.5pt;color:#444}
+.pl{font-size:9px;padding:0 3px;background:#fffd;border:0;box-shadow:none}.pl:before{display:none}
+@media print{.bar,.hint{display:none}body{background:#fff}.wrap{padding:0;overflow:visible}.sheet{box-shadow:none;margin:10mm auto 0}.leaflet-control-zoom{display:none}}
+</style>
+</head>
+<body>
+<div class="bar">
+  <div class="grp"><input id="q" placeholder="Place or lat,lon" size="16"><button id="go">Find</button></div>
+  <button id="gs" title="Centre the sheet on the start of the route at the chosen scale">Go to route start</button>
+  <select id="sc" title="Printed scale"><option value="25000">1:25,000</option><option value="50000" selected>1:50,000</option><option value="100000">1:100,000</option></select>
+  <select id="or"><option value="land">Landscape</option><option value="port">Portrait</option></select>
+  <select id="ly"><option value="otm">Topo (OpenTopoMap)</option><option value="osm">Streets (OSM)</option></select>
+  <div class="grp" title="Jump one sheet, keeping 1 cm overlap"><button data-m="-1,0">◀</button><button data-m="0,-1">▲</button><button data-m="0,1">▼</button><button data-m="1,0">▶</button></div>
+  <div class="grp">Sheet <input id="no" type="number" value="1" min="1" style="width:64px"></div>
+  <input id="ti" value="My route" size="18" title="Title printed on the sheet">
+  <div class="grp">Decl. <input id="dc" type="number" value="6" step="0.5" style="width:64px">° E</div>
+  <button id="pinb">Add pins</button>
+  <button id="clr">Clear pins</button>
+  <button id="gpxb">Load GPX route</button><input id="gpx" type="file" accept=".gpx" hidden>
+  <button id="poib" title="Springs, taps, wells, shelters, huts, shops, fuel from OpenStreetMap">Springs &amp; POIs</button>
+  <button id="pr" class="main">Print sheet</button>
+</div>
+<div class="bar" style="position:static;border-top:0">
+  <b>Route</b>
+  <select id="rm"><option value="car">Paved – fastest (car)</option><option value="foot">Mountain – on foot</option></select>
+  <input id="rv" size="46" placeholder="start lat,lon; via lat,lon; end lat,lon" title="Points as lat,lon separated by ; (start; via; via; end)">
+  <button id="rb">Build route</button>
+  <button id="rs">Save GPX</button>
+  <span id="ri" style="font-size:14px"></span>
+</div>
+<div class="hint">Print at <b>100% / Actual size</b> (not "Fit to page"), A4, laser printer if possible. Red dashed lines = magnetic north. Pin mode: click the map to drop a labelled pin (spring, shelter, shop); click a pin to delete it. Arrows move exactly one sheet with 1 cm overlap and bump the sheet number.</div>
+<div class="wrap">
+  <div class="sheet land" id="sh">
+    <div id="map"></div>
+    <svg id="mn" preserveAspectRatio="none"></svg>
+    <div class="foot"><b id="fno">#1</b><span id="fti"></span><span id="fsc"></span><span id="fmn"></span><span id="fdt"></span><span id="fpoi"></span><span class="r" id="fat"></span></div>
+  </div>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>{
+const $=id=>document.getElementById(id);
+const MM=96/25.4, MPX=0.0254/96, EQ=156543.03392;
+const layers={
+  otm:L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',{subdomains:'abc',maxZoom:17,at:'© OSM contributors, SRTM · OpenTopoMap (CC-BY-SA)'}),
+  osm:L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,at:'© OpenStreetMap contributors'})
+};
+let S={};try{S=JSON.parse(localStorage.getItem('a4map')||'{}')}catch(e){}
+if(S.t)$('ti').value=S.t; if(S.d)$('dc').value=S.d;
+const map=L.map('map',{zoomSnap:0,zoomDelta:.5,attributionControl:false}).setView(S.c||[42.73,25.48],8);
+L.control.scale({imperial:false,maxWidth:220,position:'bottomleft'}).addTo(map);
+let cur=null, route=null, routeLL=S.r||null, pinMode=false, pinData=S.p||[];
+const pins=L.layerGroup().addTo(map);
+const cosLat=()=>Math.cos(map.getCenter().lat*Math.PI/180);
+const mpp=()=>EQ*cosLat()/2**map.getZoom();
+function save(){try{localStorage.setItem('a4map',JSON.stringify({c:map.getCenter(),p:pinData,t:$('ti').value,d:$('dc').value,r:routeLL,n:routeName,v:$('rv').value,m:$('rm').value}))}catch(e){}}
+function setLayer(k){if(cur)map.removeLayer(cur);cur=layers[k].addTo(map);$('fat').textContent=layers[k].options.at}
+function fitScale(){map.setZoom(Math.log2(EQ*cosLat()/(+$('sc').value*MPX)),{animate:false})}
+function foot(){
+  const s=Math.round(mpp()/MPX/500)*500;
+  $('fno').textContent='#'+$('no').value;
+  $('fti').textContent=$('ti').value;
+  $('fsc').textContent='1:'+s.toLocaleString('en')+' (at 100%)';
+  $('fmn').textContent='MN '+$('dc').value+'° E = red dashed';
+  $('fdt').textContent=new Date().toLocaleDateString('en-GB');
+  save();
+}
+function mn(){
+  const sh=$('sh'),w=sh.clientWidth/MM,h=sh.clientHeight/MM-9,d=+$('dc').value||0,svg=$('mn');
+  svg.setAttribute('viewBox',`0 0 ${w} ${h}`);
+  let g='';for(let x=-w;x<2*w;x+=40)g+=`<line x1="${x}" y1="${-h}" x2="${x}" y2="${2*h}"/>`;
+  svg.innerHTML=`<g transform="rotate(${d} ${w/2} ${h/2})" stroke="#c62828" stroke-width=".35" stroke-dasharray="4 2" fill="none">${g}</g><text x="${w-26}" y="7" font-size="4.5" font-family="sans-serif" fill="#c62828">MN ↗ ${d}°</text>`;
+}
+function orient(){
+  const o=$('or').value;$('sh').className='sheet '+o;
+  $('pg').textContent=`@page{size:A4 ${o==='land'?'landscape':'portrait'};margin:0}`;
+  map.invalidateSize();mn();
+}
+function drawPins(){
+  pins.clearLayers();
+  pinData.forEach((p,i)=>{
+    L.circleMarker([p[0],p[1]],{radius:6,color:'#000',weight:1.5,fillColor:'#1e88e5',fillOpacity:1})
+      .bindTooltip(p[2]||String(i+1),{permanent:true,direction:'right',offset:[6,0]})
+      .on('click',e=>{L.DomEvent.stop(e);if(confirm('Delete pin "'+(p[2]||i+1)+'"?')){pinData.splice(i,1);drawPins();save()}})
+      .addTo(pins);
+  });
+}
+function drawRoute(){if(route)map.removeLayer(route);route=routeLL?L.polyline(routeLL,{color:'#c62828',weight:4,opacity:.75}).addTo(map):null}
+function go(c){map.setView(c,map.getZoom(),{animate:false});fitScale();foot()}
+async function find(){
+  const v=$('q').value.trim();if(!v)return;
+  const m=v.match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+  if(m){go([+m[1],+m[2]]);return}
+  try{
+    const r=await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&q='+encodeURIComponent(v));
+    const j=await r.json();
+    if(j[0])go([+j[0].lat,+j[0].lon]);else alert('Not found. Try the local spelling, or type lat,lon.');
+  }catch(e){alert('Search failed. Type coordinates as lat,lon instead.')}
+}
+$('go').onclick=find;
+$('q').onkeydown=e=>{if(e.key==='Enter')find()};
+document.querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>{
+  const [dx,dy]=b.dataset.m.split(',').map(Number),s=map.getSize(),ov=10*MM;
+  map.panBy([dx*(s.x-ov),dy*(s.y-ov)],{animate:false});
+  $('no').value=+$('no').value+1;foot();
+});
+$('sc').onchange=()=>{fitScale();foot()};
+$('or').onchange=()=>{orient();foot()};
+$('ly').onchange=()=>setLayer($('ly').value);
+$('no').oninput=$('ti').oninput=foot;
+$('dc').oninput=()=>{mn();foot()};
+$('pinb').onclick=()=>{pinMode=!pinMode;$('pinb').classList.toggle('on',pinMode);$('pinb').textContent=pinMode?'Pin mode ON':'Add pins';map.getContainer().style.cursor=pinMode?'crosshair':''};
+$('clr').onclick=()=>{if(pinData.length&&confirm('Remove all pins?')){pinData=[];drawPins();save()}};
+map.on('click',e=>{
+  if(!pinMode)return;
+  const t=prompt('Pin label (e.g. spring, shelter, shop):','');
+  if(t===null)return;
+  pinData.push([+e.latlng.lat.toFixed(5),+e.latlng.lng.toFixed(5),t.trim()]);drawPins();save();
+});
+$('gpxb').onclick=()=>$('gpx').click();
+$('gpx').onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;
+  const x=new DOMParser().parseFromString(await f.text(),'application/xml');
+  const pts=[...x.querySelectorAll('trkpt,rtept')].map(n=>[+(+n.getAttribute('lat')).toFixed(5),+(+n.getAttribute('lon')).toFixed(5)]);
+  if(!pts.length){alert('No route points found in that GPX file.');return}
+  routeLL=pts;drawRoute();map.fitBounds(route.getBounds(),{animate:false});fitScale();foot();
+};
+const OVERPASS=['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter','https://overpass.private.coffee/api/interpreter'];
+const PC={water:'#1565c0',shel:'#8d4b1f',shop:'#2e7d32'};
+const poi=L.layerGroup().addTo(map), seen=new Set(); let poiOn=false, busy=false;
+function kind(t){
+  if(t.natural==='spring'||t.amenity==='drinking_water'||t.man_made==='water_well'||t.amenity==='water_point')return 'water';
+  if(t.amenity==='shelter'||/hut/.test(t.tourism||''))return 'shel';
+  return 'shop';
+}
+async function loadPOI(){
+  if(busy)return;busy=true;$('poib').textContent='Loading…';
+  const b=map.getBounds(),bb=[b.getSouth(),b.getWest(),b.getNorth(),b.getEast()].map(v=>v.toFixed(4)).join(',');
+  const q=`[out:json][timeout:60][bbox:${bb}];(node["natural"="spring"];node["amenity"~"^(drinking_water|water_point|shelter|fuel)$"];node["man_made"="water_well"];nwr["tourism"~"^(alpine_hut|wilderness_hut)$"];node["shop"~"^(convenience|supermarket|general)$"];);out center 3000;`;
+  const area=(b.getNorth()-b.getSouth())*(b.getEast()-b.getWest());
+  if(area>1.5){$('poib').textContent='Zoom in for POIs';busy=false;return}
+  let j=null,why='';
+  for(const host of OVERPASS){
+    try{
+      const r=await fetch(host+'?data='+encodeURIComponent(q));
+      if(!r.ok){why='HTTP '+r.status;continue}
+      j=await r.json();break;
+    }catch(err){why='network'}
+  }
+  if(!j){$('poib').textContent='POIs failed ('+why+') – click to retry';poiOn=false;$('poib').classList.remove('on');busy=false;return}
+  for(const e of j.elements){
+    if(seen.has(e.type+e.id))continue;seen.add(e.type+e.id);
+    const lat=e.lat??e.center?.lat,lon=e.lon??e.center?.lon;if(lat==null)continue;
+    const t=e.tags||{},k=kind(t);
+    const m=L.circleMarker([lat,lon],{radius:k==='water'?5:4,color:'#fff',weight:1.2,fillColor:PC[k],fillOpacity:1});
+    if(k!=='shop'&&t.name)m.bindTooltip(t.name,{permanent:true,direction:'right',offset:[5,0],className:'pl'});
+    m.addTo(poi);
+  }
+  $('poib').textContent='POIs ON ('+seen.size+')';
+  busy=false;
+}
+$('poib').onclick=()=>{
+  poiOn=!poiOn;$('poib').classList.toggle('on',poiOn);
+  $('fpoi').innerHTML=poiOn?'<span style="color:#1565c0">● water</span> <span style="color:#8d4b1f">● shelter/hut</span> <span style="color:#2e7d32">● shop/fuel</span>':'';
+  if(poiOn)loadPOI();else{poi.clearLayers();seen.clear();$('poib').textContent='Springs & POIs'}
+};
+let pt;map.on('moveend',()=>{if(poiOn){clearTimeout(pt);pt=setTimeout(loadPOI,600)}});
+let routeName=S.n||'route';
+$('rv').value=S.v||''; if(S.m)$('rm').value=S.m;
+$('rm').onchange=save;
+$('rv').oninput=save;
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[c]));
+$('rb').onclick=async()=>{
+  const pts=$('rv').value.split(';').map(s=>s.trim()).filter(Boolean).map(s=>s.split(',').map(Number));
+  if(pts.length<2||pts.some(p=>p.length!==2||p.some(isNaN))){$('ri').textContent='Need 2+ points: lat,lon; lat,lon';return}
+  const c=pts.map(p=>p[1]+','+p[0]).join(';'),foot=$('rm').value==='foot';
+  const url=foot?`https://routing.openstreetmap.de/routed-foot/route/v1/foot/${c}?overview=full&geometries=geojson`
+                :`https://router.project-osrm.org/route/v1/driving/${c}?overview=full&geometries=geojson`;
+  $('ri').textContent='Routing…';
+  try{
+    const j=await (await fetch(url)).json();
+    if(!j.routes||!j.routes.length)throw 0;
+    const r=j.routes[0],km=r.distance/1000;
+    routeLL=r.geometry.coordinates.map(([x,y])=>[+y.toFixed(5),+x.toFixed(5)]);
+    routeName=foot?'mountain-route':'paved-route';
+    drawRoute();map.fitBounds(route.getBounds(),{animate:false});
+    $('ri').textContent=km.toFixed(0)+' km · '+(foot?'~'+Math.round(km/4)+' h walking':'~'+Math.round(r.duration/60)+' min drive')+' · now press Go to route start';
+    try{localStorage.setItem('a4map',JSON.stringify(Object.assign(JSON.parse(localStorage.getItem('a4map')||'{}'),{r:routeLL,n:routeName,v:$('rv').value,m:$('rm').value})))}catch(e){}
+  }catch(e){$('ri').textContent='Routing failed – retry, or plan on mapy.com and use Load GPX'}
+};
+$('rs').onclick=()=>{
+  if(!routeLL){$('ri').textContent='Build or load a route first';return}
+  const w=pinData.map(p=>`<wpt lat="${p[0]}" lon="${p[1]}"><name>${esc(p[2]||'pin')}</name></wpt>`).join('\n');
+  const g=`<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="PaperTrail" xmlns="http://www.topografix.com/GPX/1/1">\n${w}\n<trk><name>${routeName}</name><trkseg>\n${routeLL.map(p=>`<trkpt lat="${p[0]}" lon="${p[1]}"/>`).join('\n')}\n</trkseg></trk>\n</gpx>`;
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([g],{type:'application/gpx+xml'}));a.download=routeName+'.gpx';document.body.appendChild(a);a.click();a.remove();
+};
+$('gs').onclick=()=>{if(!routeLL){$('ri').textContent='Build or load a route first';return}$('no').value=1;go(routeLL[0])};
+$('pr').onclick=()=>window.print();
+map.on('moveend zoomend',foot);
+setLayer('otm');orient();drawPins();drawRoute();fitScale();foot();
+}</script>
+</body>
+</html>
